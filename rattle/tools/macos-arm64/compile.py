@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Compile a small Rattle expression program to an experimental arm64 Mach-O."""
+"""Compile a small Rattle program for macOS arm64 or inspect its reference MIR."""
 
 import argparse
 import json
@@ -16,45 +16,75 @@ ROOT = HERE.parents[2]
 ANTT = ROOT / "antt/target/release/antt"
 
 
-def lower(source, work):
+def evaluate(module, definitions):
+    module.write_text("from std.List use [], ◌∷◌\n" + definitions, encoding="utf-8")
+    # AnTT's ELF build ID is not available on Darwin. Check imports from source.
+    result = subprocess.run(
+        ["/usr/bin/arch", "-arm64", ANTT, "nf", "--no-cache", "--whole", module, "value"],
+        cwd=module.parent.parent, stdout=subprocess.PIPE, encoding="utf-8",
+    )
+    if result.returncode:
+        sys.stderr.write(result.stdout)
+        raise SystemExit("AnTT could not evaluate the requested output")
+    return result.stdout
+
+
+def lower(source, work, emit_mir):
     # Like reference/stage0, pass source bytes as data, never as AnTT syntax.
     project = {
         "name": "DarwinInput",
         "mounts": {"RattleDarwin": str(HERE), "std": str(ROOT / "antt/lib")},
         "native-extensions": ["nat", "char", "string"],
     }
+    if emit_mir:
+        # AnTT needs direct mounts to print qualified names in the normal form.
+        project["mounts"].update({
+            "RattleLanguage": str(ROOT / "rattle/logic/semantics/language"),
+            "RattleReference": str(ROOT / "rattle/reference"),
+        })
     (work / "antt-project.json").write_text(json.dumps(project), encoding="utf-8")
     module = work / "src/Lib.antt"
     module.parent.mkdir()
     numbers = ", ".join(map(str, source))
-    module.write_text(
+    result = evaluate(
+        module,
         "from Prim.Native.String use String\n"
         "from RattleDarwin use compile\n"
-        "from std.List use [], ◌∷◌\n"
         "abbrev pub value : String\n"
         f"value = compile [ {numbers} ]\n",
-        encoding="utf-8",
     )
-    # AnTT's ELF build ID is not available on Darwin. Check imports from source.
-    result = subprocess.run(
-        ["/usr/bin/arch", "-arm64", ANTT, "nf", "--no-cache", "--whole", module, "value"],
-        cwd=work, stdout=subprocess.PIPE, encoding="utf-8",
-    )
-    if result.returncode:
-        sys.stderr.write(result.stdout)
-        raise SystemExit("AnTT could not evaluate the macOS backend")
     try:
-        value = json.loads(result.stdout)
+        value = json.loads(result)
     except ValueError:
-        raise SystemExit(f"Unexpected AnTT output: {result.stdout[:300]}") from None
+        raise SystemExit(f"Unexpected AnTT output: {result[:300]}") from None
     if not isinstance(value, str) or not value.startswith("ok:"):
         raise SystemExit(f"Rattle: {value}")
-    return value[3:].replace("|", "\n")
+
+    if emit_mir:
+        # Run the upstream front end only after the subset check above. AnTT's
+        # nf command can succeed even when the evaluated program was refused.
+        report = evaluate(
+            module,
+            "from RattleDarwin.Reference use Report, inspect\n"
+            "abbrev pub value : Report\n"
+            f"value = inspect [ {numbers} ]\n",
+        )
+        if not report.startswith("RattleReference.Prelude.Actions.accepted "):
+            raise SystemExit(f"Reference front end did not produce MIR: {report[:300]}")
+        return report
+
+    body = value[3:].replace("|", "\n")
+    return f".text\n.globl _main\n.p2align 2\n_main:\n{body}\nret\n"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("-S", "--assembly", action="store_true",
+                        help="write assembly instead of linking a Mach-O executable")
+    output.add_argument("--emit-mir", action="store_true",
+                        help="dump the upstream reference MIR for inspection only")
     parser.add_argument("-o", "--output", required=True, type=Path)
     args = parser.parse_args()
     if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
@@ -65,17 +95,17 @@ def main():
     if args.output.exists() and args.output.samefile(args.source):
         parser.error("source and output must be different files")
 
-    # Keep the old output intact until both lowering and linking succeed.
+    # Only replace the old output after all requested stages succeed.
     with TemporaryDirectory(prefix=".rattle-", dir=args.output.absolute().parent) as tmp:
         work = Path(tmp)
-        body = lower(args.source.read_bytes(), work)
-        assembly = work / "main.s"
-        assembly.write_text(
-            f".text\n.globl _main\n.p2align 2\n_main:\n{body}\nret\n", encoding="ascii"
-        )
-        binary = work / "program"
-        subprocess.run(["/usr/bin/clang", "-arch", "arm64", assembly, "-o", binary], check=True)
-        binary.replace(args.output)
+        text = lower(args.source.read_bytes(), work, args.emit_mir)
+        artifact = work / ("main.mir" if args.emit_mir else "main.s")
+        artifact.write_text(text, encoding="utf-8")
+        if not (args.assembly or args.emit_mir):
+            binary = work / "program"
+            subprocess.run(["/usr/bin/clang", "-arch", "arm64", artifact, "-o", binary], check=True)
+            artifact = binary
+        artifact.replace(args.output)
 
 
 if __name__ == "__main__":

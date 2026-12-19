@@ -1,11 +1,18 @@
-# Rattle
+# Rattle ARM64
 
-> **Apple Silicon experiment · [bruce3401/rattle](https://github.com/bruce3401/rattle)**
->
-> This fork adds a [macOS arm64 quickstart](rattle/tools/macos-arm64/README.md) for compiling
-> a small subset of Rattle to native Mach-O executables. It uses the upstream grammar, not
-> the full self-hosted compiler. The new backend is **not verified**. The original
-> [Anthropic project](https://github.com/anthropics/rattle) and its Linux instructions are described below.
+[bruce3401/rattle-arm64](https://github.com/bruce3401/rattle-arm64) is an experimental fork of
+[Anthropic's Rattle](https://github.com/anthropics/rattle). It compiles a small subset of Rattle
+directly to ARM64 assembly and native Mach-O executables on Apple Silicon, without Rosetta or Linux.
+
+**[Build on macOS](rattle/tools/macos-arm64/README.md)** · [RGB332 example](rattle/tools/macos-arm64/rgb332.rt) · [ARM64 backend](rattle/tools/macos-arm64/src/Lib.antt) · [Tests](rattle/tools/macos-arm64/smoke.sh)
+
+The current subset supports a single `main` returning `u8`, immutable byte locals, and
+checked arithmetic. The backend uses the upstream grammar, **not** the full self-hosted
+compiler. The Linux correctness proofs do **not** cover the ARM64 output.
+
+---
+
+## Upstream Rattle (x86-64 Linux)
 
 Research preview. Not maintained and not accepting contributions.
 

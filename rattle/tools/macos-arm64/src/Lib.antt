@@ -1,24 +1,28 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Experimental Darwin arm64 lowering for a single u8 expression.
+-- Experimental Darwin arm64 lowering for immutable u8 locals and arithmetic.
+pub mod Reference
+
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
 from Prim.Native.String use String, slice, ◌++◌
 from Rattle.base.specs.Text use Text
 from Rattle.std_lemmas.specs.Comparisons use bytes_eq
 from Rattle.syntax.specs.Ast use Ast, Sort
-from Rattle.syntax.specs.Grammar use body, file, parse
+from Rattle.syntax.specs.Grammar use body, file, identifier, parse
 from Rattle.syntax.specs.Input use from_source
 from Rattle.syntax.specs.Literals use Value, literal_value
-from Rattle.syntax.specs.Lookahead use at_word, next, non
-from Rattle.syntax.specs.Notation use Rule, is, only_if, token, ◌<·◌, ◌~◌
+from Rattle.syntax.specs.Lookahead use at, at_list_end, at_word, non, ◌or◌
+from Rattle.syntax.specs.Notation use Rule, is, repeat, token, ◌<·◌, ◌~◌, ◌⇒◌, ◌∣◌
 from Rattle.syntax.specs.Tokens use decimal_end
-from Rattle.syntax.types use Minus, Plus, Star, token-TokenKind as TokenKind
+from Rattle.syntax.types use
+    CloseBrace, ColonColon, Minus, Plus, Pound, Star, token-TokenKind as TokenKind
+from RattleLemmas.Options use is_none
 from RattleLemmas.Tests use if◌then◌else◌
 from RattleLemmas.Text use codes
 from native.Bool use ltb
-from native.List use drop
+from native.List use drop, length
 from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
-from std.List use []
+from std.List use List, [], ◌∷◌
 from std.Option use Option, bind, none, some
 
 -- Every subtree leaves its value in w0 and restores sp. Check the value at
@@ -57,28 +61,65 @@ combine (x, left) op (y, right) =
       | _ ↦ none
     ]
 
-abbrev lower : Ast Sort.expr → Option Code
-lower (Ast.literal word) = literal_code word
-lower (Ast.binary left op right) =
-    bind (lower left) λ a. bind (lower right) λ b. combine a op b
-lower _ = none
+-- Bind a name to its checked value and the instruction that reads it.
+abbrev Locals : Type 0
+Locals = List (Text × Code)
 
--- The AST erases empty generic and where lists, type parentheses and
--- statement hints. Check the exact prefix with the grammar's token rules.
-abbrev header : Rule Bool
-header =
+abbrev lookup : Locals → Text → Option Code
+lookup [] _ = none
+lookup ((key, read) ∷ rest) name = if bytes_eq key name then some read else lookup rest name
+
+abbrev simple_name : Ast Sort.path → Option Text
+simple_name (Ast.plain_path (Ast.cons (Ast.plain_segment name Ast.nil) Ast.nil)) = some name
+simple_name _ = none
+
+abbrev lower : Locals → Ast Sort.expr → Option Code
+lower _ (Ast.literal word) = literal_code word
+lower locals (Ast.named path) = bind (simple_name path) (lookup locals)
+lower locals (Ast.binary left op right) =
+    bind (lower locals left) λ a. bind (lower locals right) λ b. combine a op b
+lower _ _ = none
+
+-- Each binding keeps one caller-saved register for the rest of main. No
+-- shadowing or spills. Evaluate the initializer before extending the scope.
+abbrev registers : List String
+registers = [ "w8", "w9", "w10", "w11", "w12", "w13", "w14", "w15" ]
+
+abbrev statements : Locals → List String → Ast (Sort.many Sort.statement) → Option Code
+statements locals _ (Ast.cons (Ast.evaluate expression false) Ast.nil) = lower locals expression
+statements locals (reg ∷ free)
+    (Ast.cons (Ast.let_statement (Ast.path_pattern path) (Ast.some (Ast.named_type ty))
+        (Ast.some rhs) Ast.none) rest) =
+    bind (simple_name path) λ name.
+    bind (simple_name ty) λ annotation.
+    if bytes_eq annotation (codes "u8") && is_none (lookup locals name)
+    then (
+      bind (lower locals rhs) λ init.
+      let read : Code = (init.0, "mov w0, " ++ reg) in
+      let store = "|mov " ++ (reg ++ ", w0|") in
+      bind (statements ((name, read) ∷ locals) free rest) λ tail.
+      some (tail.0, init.1 ++ (store ++ tail.1)))
+    else none
+statements _ _ _ = none
+
+-- The AST erases statement hints, some pattern and type parentheses, and
+-- empty generic lists. Keep the plain spellings using the grammar's tokens.
+abbrev body_token : Rule Text
+body_token =
+    "let" ⇒ identifier ~ ":" <· identifier ~ "="
+    ∣ token (non (at Pound or at ColonColon))
+
+abbrev plain_syntax : ℕ → Rule Bool
+plain_syntax limit =
     is true ~ "fn" <· token (at_word (codes "main")) ~ "(" ~ ")" ~ "->"
-    <· token (at_word (codes "u8")) ~ "{" <· only_if (non (next "#"))
+    <· token (at_word (codes "u8")) ~ "{" <· repeat limit (at_list_end CloseBrace) body_token ~ "}"
 
 abbrev program : Text → Option Code
-program source = bind (parse header (from_source source)) λ _.
+program source = bind (parse (plain_syntax (length source)) (from_source source)) λ _.
     elim (file source) [
       | some (Ast.cons (Ast.declared Ast.nil Ast.private _
           (Ast.function_item none _ Ast.nil Ast.nil (Ast.some _) Ast.nil Ast.nil (some input)))
-          Ast.nil) ↦ elim (body input) [
-            | some (Ast.cons (Ast.evaluate expression false) Ast.nil) ↦ lower expression
-            | _ ↦ none
-          ]
+          Ast.nil) ↦ bind (body input) (statements [] registers)
       | _ ↦ none
     ]
 

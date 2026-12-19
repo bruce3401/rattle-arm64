@@ -7,8 +7,7 @@ trap 'rm -rf "$work"' EXIT
 source_file="$work/test input.rt"
 program="$work/native program"
 
-run_case() {
-    /usr/bin/python3 compile.py "$1" -o "$program"
+check_exit() {
     file -b "$program" | grep -E '^Mach-O 64-bit executable arm64$'
     local status=0
     /usr/bin/arch -arm64 "$program" || status=$?
@@ -19,9 +18,14 @@ run_case() {
     echo "native exit: $status"
 }
 
+run_case() {
+    /usr/bin/python3 compile.py "$1" -o "$program"
+    check_exit "$1" "$2"
+}
+
 reject() {
     printf '%s\n' "$1" > "$source_file"
-    if /usr/bin/python3 compile.py "$source_file" -o "$program" > "$work/log" 2>&1; then
+    if /usr/bin/python3 compile.py "$source_file" "${@:2}" -o "$program" > "$work/log" 2>&1; then
         echo "unexpectedly compiled: $1" >&2
         exit 1
     fi
@@ -35,6 +39,45 @@ printf '%s\n' 'fn main() -> u8 { 255u8 - 5 * 7 }' > "$source_file"
 run_case "$source_file" 220
 printf '%s\n' 'fn main() -> u8 { 17 - (9 + 8) }' > "$source_file"
 run_case "$source_file" 0
+
+# Check both output modes with the same program. A literal return alone is not enough.
+run_case rgb332.rt 171
+asm="$work/color packing.s"
+/usr/bin/python3 compile.py -S rgb332.rt -o "$asm"
+grep -Eq 'mov w8, w0' "$asm"
+grep -Eq 'mov w0, w8' "$asm"
+/usr/bin/clang -arch arm64 "$asm" -o "$program"
+check_exit rgb332.rt 171
+
+# Check the independent reference path on the same bytes, not a hand-written MIR fixture.
+mir="$work/color packing.mir"
+/usr/bin/python3 compile.py --emit-mir rgb332.rt -o "$mir"
+grep -Fq 'result = RattleLanguage.Syntax.int RattleLanguage.Syntax.u8' "$mir"
+grep -Fq 'RattleLanguage.Syntax.mul ' "$mir"
+grep -Fq 'RattleLanguage.Syntax.add ' "$mir"
+grep -Fq 'RattleLanguage.Syntax.return ' "$mir"
+if grep -Fq 'out of reach' "$mir"; then
+    echo 'unresolved name in reference MIR' >&2
+    exit 1
+fi
+echo 'reference MIR: u8 multiply, add, return'
+
+# All eight locals remain usable, including inside a nested right operand.
+cat > "$source_file" <<'RT'
+fn main() -> u8 {
+    let a: u8 = 2;
+    let b: u8 = a * 3;
+    let c: u8 = a + b;
+    let d: u8 = b + c;
+    let e: u8 = c + d;
+    let f: u8 = d + e;
+    let g: u8 = e + f;
+    let h: u8 = f + g;
+    h - (g - (a + b))
+}
+RT
+run_case "$source_file" 44
+ninth=$(sed 's/    h -/    let i: u8 = h; i -/' "$source_file")
 ln "$source_file" "$work/alias.rt"
 if /usr/bin/python3 compile.py "$source_file" -o "$work/alias.rt" 2> "$work/log"; then
     echo 'overwrote a source alias' >&2
@@ -54,4 +97,16 @@ reject 'fn other() -> u8 { 7 }'
 reject 'fn main() -> u8 ensures { result ≡ 0 } { 1 }'
 reject 'fn main() -> u8 { 1 } fn extra() -> u8 { 2 }'
 reject 'fn main() -> u16 { 7 }'
+reject 'fn main() -> u8 { missing }'
+reject 'fn main() -> u8 { let x: u8 = x + 1; x }'
+reject 'fn main() -> u8 { let x: u8 = y; let y: u8 = 1; x }'
+reject 'fn main() -> u8 { let x: u8 = 2; let x: u8 = 3; x }'
+reject 'fn main() -> u8 { let mut x: u8 = 2; x }'
+reject 'fn main() -> u8 { let x: u16 = 2; x }'
+reject 'fn main() -> u8 { let x = 2; x }'
+reject 'fn main() -> u8 { let x: u8 = 256; 0 }'
+reject 'fn main() -> u8 { let x: u8 = 250; x + 6 }' -S
+reject 'fn main() -> u8 { let a: u8 = 1; a - 2 }' --emit-mir
+reject 'fn main() -> u8 { let a: u8 = 1; #[allow(unused)] let b: u8 = 2; a }'
+reject "$ninth"
 echo 'macOS arm64 smoke tests passed'
