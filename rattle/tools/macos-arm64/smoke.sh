@@ -7,6 +7,9 @@ trap 'rm -rf "$work"' EXIT
 source_file="$work/test input.rt"
 program="$work/native program"
 
+# Exercise the typed emitter directly, including cases the source gate rejects.
+/usr/bin/arch -arm64 ../../../antt/target/release/antt check --no-cache tests/src
+
 check_exit() {
     file -b "$program" | grep -E '^Mach-O 64-bit executable arm64$'
     local status=0
@@ -39,17 +42,25 @@ printf '%s\n' 'fn main() -> u8 { 255u8 - 5 * 7 }' > "$source_file"
 run_case "$source_file" 220
 printf '%s\n' 'fn main() -> u8 { 17 - (9 + 8) }' > "$source_file"
 run_case "$source_file" 0
+printf '%s\n' 'fn main() -> u8 { 255u8 }' > "$source_file"
+run_case "$source_file" 255
+printf '%s\n' 'fn main() -> u8 { let a: u8 = 17; let b: u8 = a * 5; b - (a - 8) }' > "$source_file"
+run_case "$source_file" 76
+printf '%s\n' 'fn main() -> u8 { let a: u8 = 11; let b: u8 = a * 2; (b - a) * (a + a) }' > "$source_file"
+run_case "$source_file" 242
 
 # Check both output modes with the same program. A literal return alone is not enough.
 run_case rgb332.rt 171
 asm="$work/color packing.s"
 /usr/bin/python3 compile.py -S rgb332.rt -o "$asm"
-grep -Eq 'mov w8, w0' "$asm"
-grep -Eq 'mov w0, w8' "$asm"
+grep -Eq '^[[:space:]]*strb[[:space:]]' "$asm"
+grep -Eq '^[[:space:]]*ldrb[[:space:]]' "$asm"
+grep -Eq '^[[:space:]]*mul[[:space:]]' "$asm"
+grep -Eq '^[[:space:]]*add[[:space:]]+w' "$asm"
 /usr/bin/clang -arch arm64 "$asm" -o "$program"
 check_exit rgb332.rt 171
 
-# Check the independent reference path on the same bytes, not a hand-written MIR fixture.
+# Inspect the typed entry point consumed by code generation on the same bytes.
 mir="$work/color packing.mir"
 /usr/bin/python3 compile.py --emit-mir rgb332.rt -o "$mir"
 grep -Fq 'result = RattleLanguage.Syntax.int RattleLanguage.Syntax.u8' "$mir"

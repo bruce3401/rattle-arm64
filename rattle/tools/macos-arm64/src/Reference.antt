@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Inspect the reference front end's typed main, not a Darwin codegen input yet.
+-- Get the typed entry point shared by ARM64 emission and the MIR dump.
 from Rattle.limits.specs.TheConstants use DEFAULT_MACRO_DEPTH, DEFAULT_SEARCH_DEPTH, DEFAULT_TYPE_DEPTH
 from RattleLanguage.Syntax use Function
 from RattleReference.Names.Crates use Crate

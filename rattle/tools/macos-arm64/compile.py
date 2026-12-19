@@ -46,6 +46,22 @@ def lower(source, work, emit_mir):
     module = work / "src/Lib.antt"
     module.parent.mkdir()
     numbers = ", ".join(map(str, source))
+    if emit_mir:
+        # The diagnostic prints the same typed input that compile passes to
+        # Machine.emit. AnTT can normalize a refusal with exit status zero.
+        report = evaluate(
+            module,
+            "from RattleDarwin use inspect\n"
+            "from RattleDarwin.Reference use Report\n"
+            "abbrev pub value : Report\n"
+            f"value = inspect [ {numbers} ]\n",
+        )
+        if report.startswith("RattleReference.Prelude.Actions.refused "):
+            raise SystemExit(f"Rattle: error: reference MIR unavailable: {report[:300]}")
+        if not report.startswith("RattleReference.Prelude.Actions.accepted "):
+            raise SystemExit(f"Unexpected AnTT output: {report[:300]}")
+        return report
+
     result = evaluate(
         module,
         "from Prim.Native.String use String\n"
@@ -60,19 +76,6 @@ def lower(source, work, emit_mir):
     if not isinstance(value, str) or not value.startswith("ok:"):
         raise SystemExit(f"Rattle: {value}")
 
-    if emit_mir:
-        # Run the upstream front end only after the subset check above. AnTT's
-        # nf command can succeed even when the evaluated program was refused.
-        report = evaluate(
-            module,
-            "from RattleDarwin.Reference use Report, inspect\n"
-            "abbrev pub value : Report\n"
-            f"value = inspect [ {numbers} ]\n",
-        )
-        if not report.startswith("RattleReference.Prelude.Actions.accepted "):
-            raise SystemExit(f"Reference front end did not produce MIR: {report[:300]}")
-        return report
-
     body = value[3:].replace("|", "\n")
     return f".text\n.globl _main\n.p2align 2\n_main:\n{body}\nret\n"
 
@@ -84,7 +87,7 @@ def main():
     output.add_argument("-S", "--assembly", action="store_true",
                         help="write assembly instead of linking a Mach-O executable")
     output.add_argument("--emit-mir", action="store_true",
-                        help="dump the upstream reference MIR for inspection only")
+                        help="dump typed reference MIR instead of emitting ARM64 code")
     parser.add_argument("-o", "--output", required=True, type=Path)
     args = parser.parse_args()
     if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
