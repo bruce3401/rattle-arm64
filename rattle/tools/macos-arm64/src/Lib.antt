@@ -1,0 +1,89 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Experimental Darwin arm64 lowering for a single u8 expression.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Prim.Native.String use String, slice, ◌++◌
+from Rattle.base.specs.Text use Text
+from Rattle.std_lemmas.specs.Comparisons use bytes_eq
+from Rattle.syntax.specs.Ast use Ast, Sort
+from Rattle.syntax.specs.Grammar use body, file, parse
+from Rattle.syntax.specs.Input use from_source
+from Rattle.syntax.specs.Literals use Value, literal_value
+from Rattle.syntax.specs.Lookahead use at_word, next, non
+from Rattle.syntax.specs.Notation use Rule, is, only_if, token, ◌<·◌, ◌~◌
+from Rattle.syntax.specs.Tokens use decimal_end
+from Rattle.syntax.types use Minus, Plus, Star, token-TokenKind as TokenKind
+from RattleLemmas.Tests use if◌then◌else◌
+from RattleLemmas.Text use codes
+from native.Bool use ltb
+from native.List use drop
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use []
+from std.Option use Option, bind, none, some
+
+-- Every subtree leaves its value in w0 and restores sp. Check the value at
+-- each node so a later operation cannot hide an overflow.
+abbrev Code : Type 0
+Code = ℕ × String
+
+abbrev checked : ℕ → String → Option Code
+checked n code = if ltb n 256 then some (n, code) else none
+
+-- A u8 immediate needs at most three digits. Print only the decoded number.
+abbrev digits : (fuel n : ℕ) → String
+digits zero _ = ""
+digits (suc fuel) n =
+    let last = slice "0123456789" (n % 10) (n % 10 + 1) in
+    if ltb n 10 then last else digits fuel (n / 10) ++ last
+
+abbrev literal_code : Text → Option Code
+literal_code word = elim (literal_value word) [
+  | some (Value.integer n suffix) ↦
+      if bytes_eq (drop (decimal_end word 0) word) suffix
+          && (bytes_eq suffix [] || bytes_eq suffix (codes "u8"))
+      then checked n ("mov w0, #" ++ digits 3 n)
+      else none
+  | _ ↦ none
+]
+
+-- Save the left operand in a 16-byte slot while evaluating the right.
+abbrev combine : Code → TokenKind → Code → Option Code
+combine (x, left) op (y, right) =
+    let operands = left ++ ("|str w0, [sp, #-16]!|" ++ (right ++ "|ldr w1, [sp], #16|")) in
+    elim op [
+      | Plus ↦ checked (x + y) (operands ++ "add w0, w1, w0")
+      | Minus ↦ if ltb x y then none else checked (x - y) (operands ++ "sub w0, w1, w0")
+      | Star ↦ checked (x * y) (operands ++ "mul w0, w1, w0")
+      | _ ↦ none
+    ]
+
+abbrev lower : Ast Sort.expr → Option Code
+lower (Ast.literal word) = literal_code word
+lower (Ast.binary left op right) =
+    bind (lower left) λ a. bind (lower right) λ b. combine a op b
+lower _ = none
+
+-- The AST erases empty generic and where lists, type parentheses and
+-- statement hints. Check the exact prefix with the grammar's token rules.
+abbrev header : Rule Bool
+header =
+    is true ~ "fn" <· token (at_word (codes "main")) ~ "(" ~ ")" ~ "->"
+    <· token (at_word (codes "u8")) ~ "{" <· only_if (non (next "#"))
+
+abbrev program : Text → Option Code
+program source = bind (parse header (from_source source)) λ _.
+    elim (file source) [
+      | some (Ast.cons (Ast.declared Ast.nil Ast.private _
+          (Ast.function_item none _ Ast.nil Ast.nil (Ast.some _) Ast.nil Ast.nil (some input)))
+          Ast.nil) ↦ elim (body input) [
+            | some (Ast.cons (Ast.evaluate expression false) Ast.nil) ↦ lower expression
+            | _ ↦ none
+          ]
+      | _ ↦ none
+    ]
+
+abbrev pub compile : Text → String
+compile source = elim (program source) [
+  | some (_, instructions) ↦ "ok:" ++ instructions
+  | none ↦ "error: expected fn main() -> u8 with a supported expression in range"
+]

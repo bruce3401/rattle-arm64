@@ -1,5 +1,12 @@
 # Rattle
 
+> **Apple Silicon experiment · [bruce3401/rattle](https://github.com/bruce3401/rattle)**
+>
+> This fork adds a [macOS arm64 quickstart](rattle/tools/macos-arm64/README.md) for compiling
+> a small subset of Rattle to native Mach-O executables. It uses the upstream grammar, not
+> the full self-hosted compiler. The new backend is **not verified**. The original
+> [Anthropic project](https://github.com/anthropics/rattle) and its Linux instructions are described below.
+
 Research preview. Not maintained and not accepting contributions.
 
 > [!WARNING]
