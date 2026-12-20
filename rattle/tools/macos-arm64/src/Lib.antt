@@ -1,8 +1,11 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Experimental Darwin arm64 lowering for immutable u8 locals and arithmetic.
+-- Experimental Darwin arm64 entry points. All modes require typed MIR.
 pub mod Machine
+pub mod Scalar
 pub mod Reference
+pub mod Dot
+pub mod Neon
 
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌
 from Prim.Native.String use String, ◌++◌
@@ -17,8 +20,12 @@ from Rattle.syntax.specs.Notation use Rule, is, repeat, token, ◌<·◌, ◌~�
 from Rattle.syntax.specs.Tokens use decimal_end
 from Rattle.syntax.types use
     CloseBrace, ColonColon, Minus, Plus, Pound, Star, token-TokenKind as TokenKind
-from RattleDarwin.Machine use emit
+pub from RattleDarwin.Dot use inspect_dot
+from RattleDarwin.Machine use emit, emit_leaf
+from RattleDarwin.Neon use emit_dot
 from RattleDarwin.Reference use Report, inspect as reference_main
+pub from RattleDarwin.Scalar use inspect_leaf
+from RattleLanguage.Syntax use Function
 from RattleLemmas.Options use is_none
 from RattleLemmas.Tests use if◌then◌else◌
 from RattleLemmas.Text use codes
@@ -111,9 +118,9 @@ inspect source = elim (program source) [
   | none ↦ refused (Failure.invalid "expected fn main() -> u8 with a supported expression in range")
 ]
 
-abbrev pub compile : Text → String
-compile source = elim (inspect source) [
-  | accepted (entry, _) ↦ elim (emit entry) [
+abbrev generate : (Function → Option String) → Report → String
+generate backend report = elim report [
+  | accepted (entry, _) ↦ elim (backend entry) [
       | some instructions ↦ "ok:" ++ instructions
       | none ↦ "error: unsupported MIR in ARM64 backend"
     ]
@@ -122,3 +129,12 @@ compile source = elim (inspect source) [
   | refused (Failure.internal_error reason) ↦ "error: reference front end failed: " ++ reason
   | refused Failure.no_fuel ↦ "error: reference front end ran out of fuel"
 ]
+
+abbrev pub compile : Text → String
+compile source = generate emit (inspect source)
+
+abbrev pub compile_leaf : Text → Text → String
+compile_leaf name source = generate emit_leaf (inspect_leaf name source)
+
+abbrev pub compile_dot : Text → Text → String
+compile_dot name source = generate emit_dot (inspect_dot name source)

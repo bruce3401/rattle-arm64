@@ -5,11 +5,16 @@
 reference front end to ARM64 assembly and native Mach-O executables on Apple Silicon, without
 Rosetta or Linux.
 
-**[Build on macOS](rattle/tools/macos-arm64/README.md)** · [RGB332 example](rattle/tools/macos-arm64/rgb332.rt) · [ARM64 backend](rattle/tools/macos-arm64/src/Machine.antt) · [Tests](rattle/tools/macos-arm64/smoke.sh)
+**[Build on macOS](rattle/tools/macos-arm64/README.md)** · [ARM64 backend](rattle/tools/macos-arm64/src/Machine.antt) · [Run the checks](rattle/tools/macos-arm64/check.sh)
 
-The current subset supports a single `main` returning `u8`, immutable byte locals, and
-checked arithmetic. This is **not** the full self-hosted compiler. The reference still uses
-the x86-64 target model, and the Linux correctness proofs do **not** cover the ARM64 output.
+| Mode | Input | Native output |
+|---|---|---|
+| Default | A `u8` main, e.g. [RGB332](rattle/tools/macos-arm64/rgb332.rt) | Executable returning an exit status |
+| [`--leaf`](rattle/tools/macos-arm64/README.md#call-a-leaf-from-c) | 1–8 `u64` arguments, typed locals, `+ - * / %` | C-callable object with checked and scalar entry points, e.g. [midpoint](rattle/tools/macos-arm64/midpoint.rt) |
+| [`--dot`](rattle/tools/macos-arm64/README.md#int8-dot-product) | One widened `i8 × u8` product | Specialized NEON reduction over buffers; requires FEAT_I8MM |
+
+This is **not** the full self-hosted compiler. The reference still uses the x86-64 target
+model, and the Linux correctness proofs do **not** cover the ARM64 output.
 
 ---
 

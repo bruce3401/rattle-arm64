@@ -2,11 +2,21 @@
 
 -- Get the typed entry point shared by ARM64 emission and the MIR dump.
 from Rattle.limits.specs.TheConstants use DEFAULT_MACRO_DEPTH, DEFAULT_SEARCH_DEPTH, DEFAULT_TYPE_DEPTH
+from RattleLanguage.Limits use CompilationConfig
 from RattleLanguage.Syntax use Function
+from RattleReference.Encoding.BuiltIn use of_code
 from RattleReference.Names.Crates use Crate
-from RattleReference.Prelude use Result, Text, [], expect, none, text, ◌>>=◌, ◌∷◌
+from RattleReference.Names.Items use EffortConfig
+from RattleReference.Prelude use Result, Text, [], expect, invalid, none, pure, text, ◌>>=◌, ◌∷◌
 from RattleReference.Prelude.Actions use Outcome
-from RattleReference.Program.Crates use compile
+from RattleReference.Program.Crates use compile, compile_crate
+from RattleReference.Program.Linking use no_crates
+
+abbrev limits : CompilationConfig
+limits = record { max_type_depth = DEFAULT_TYPE_DEPTH }
+
+abbrev effort : EffortConfig
+effort = record { search_depth = DEFAULT_SEARCH_DEPTH; max_macro_depth = DEFAULT_MACRO_DEPTH }
 
 -- Crate zero is reserved for core. The scalar subset needs no library items.
 abbrev base : Crate
@@ -17,13 +27,25 @@ app source = record { name = text "app"; dependencies = []; files = [ ([], sourc
 
 abbrev entry : Text → Result Function
 entry source = do
-  (program, id) ← compile (record { max_type_depth = DEFAULT_TYPE_DEPTH })
-      (record { search_depth = DEFAULT_SEARCH_DEPTH; max_macro_depth = DEFAULT_MACRO_DEPTH })
-      (λ _. none) [ base, app source ]
+  (program, id) ← compile limits effort (λ _. none) [ base, app source ]
   expect "main has no body" (program.functions id)
+
+-- A library has no main. Compile it with the same type and layout checks,
+-- and require exactly one function rather than guessing an item number.
+abbrev leaf : Text → Result Function
+leaf source = do
+  core ← compile_crate (no_crates limits effort) base
+  library ← compile_crate core (app source)
+  elim library.definitions [
+    | of_code _ f ∷ [] ↦ pure f
+    | _ ↦ invalid "expected exactly one function definition"
+  ]
 
 abbrev pub Report : Type 0
 Report = Outcome (Function × Unit)
 
 abbrev pub inspect : Text → Report
 inspect source = entry source tt
+
+abbrev pub inspect_leaf : Text → Report
+inspect_leaf source = leaf source tt

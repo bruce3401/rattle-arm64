@@ -1,8 +1,10 @@
 -- SPDX-License-Identifier: Apache-2.0
 
+pub mod Dot
+
 -- These cases call the emitter with typed values, not source strings. The
 -- subset check would otherwise prevent the rejection cases reaching it.
-from RattleDarwin.Machine use emit
+from RattleDarwin.Machine use emit, emit_leaf
 use RattleLanguage.Syntax as Mir
 from std.Bool use Bool, false, true
 from std.List use [], ◌∷◌
@@ -84,3 +86,84 @@ strict_overflow = refl
 
 strict_boundary : emits (sum Mir.strict (Mir.constant byte 254)) ≡ true
 strict_boundary = refl
+
+-- Exercise the ABI directly. Operand indices 0 and 1 are parameters, so
+-- the first variable has index 2, unlike in a zero-argument main.
+abbrev word : Mir.Ty
+word = Mir.int Mir.u64
+
+abbrev leaf : Mir.BinaryOp → Mir.Function
+leaf op = record {
+  generics = record { parameter_count = 0; terms = [] };
+  parameters = [ word, word ];
+  result = word;
+  variables = [ word ];
+  body = Mir.seq (Mir.assign 2 (Mir.binary op word (Mir.copy 1) (Mir.copy 0)))
+      (Mir.seq (Mir.return (Mir.copy 2)) Mir.skip);
+}
+
+abbrev callable : Mir.Function → Bool
+callable f = elim (emit_leaf f) [ some _ ↦ true | none ↦ false ]
+
+leaf_ok : callable (leaf (Mir.sub Mir.strict)) ≡ true
+leaf_ok = refl
+
+leaf_wrapping : callable (leaf (Mir.sub Mir.wrapping)) ≡ false
+leaf_wrapping = refl
+
+leaf_add : callable (leaf (Mir.add Mir.strict)) ≡ true
+leaf_add = refl
+
+leaf_mul : callable (leaf (Mir.mul Mir.strict)) ≡ true
+leaf_mul = refl
+
+leaf_div : callable (leaf (Mir.div Mir.strict)) ≡ true
+leaf_div = refl
+
+leaf_rem : callable (leaf (Mir.rem Mir.strict)) ≡ true
+leaf_rem = refl
+
+leaf_saturating : callable (leaf (Mir.add Mir.saturating)) ≡ false
+leaf_saturating = refl
+
+leaf_byte : callable (entry done) ≡ false
+leaf_byte = refl
+
+leaf_wrong_result : callable (record (leaf (Mir.sub Mir.strict)) { result = byte }) ≡ false
+leaf_wrong_result = refl
+
+leaf_wrong_input : callable (record (leaf (Mir.sub Mir.strict)) { parameters = [ byte, word ] }) ≡ false
+leaf_wrong_input = refl
+
+-- Unused arithmetic still needs a guard: a fault must not be optimized out.
+abbrev unused : Mir.Body
+unused = Mir.seq (Mir.assign 2 (Mir.binary (Mir.sub Mir.strict) word (Mir.copy 1) (Mir.copy 0)))
+    (Mir.seq (Mir.return (Mir.copy 0)) Mir.skip)
+
+leaf_unused : callable (record (leaf (Mir.sub Mir.strict)) { body = unused }) ≡ true
+leaf_unused = refl
+
+abbrev difference : Mir.Function
+difference = leaf (Mir.sub Mir.strict)
+
+leaf_no_args : callable (record difference { parameters = [] }) ≡ false
+leaf_no_args = refl
+
+leaf_too_many : callable (record difference {
+    parameters = [ word, word, word, word, word, word, word, word, word ] }) ≡ false
+leaf_too_many = refl
+
+leaf_missing_slot : callable (record difference { variables = [] }) ≡ false
+leaf_missing_slot = refl
+
+leaf_uninitialized : callable (record difference {
+    body = Mir.seq (Mir.return (Mir.copy 2)) Mir.skip }) ≡ false
+leaf_uninitialized = refl
+
+leaf_oversized : callable (record difference {
+    body = Mir.seq (Mir.return (Mir.constant word 18446744073709551616)) Mir.skip }) ≡ false
+leaf_oversized = refl
+
+leaf_bad_type : callable (record difference {
+    body = Mir.seq (Mir.return (Mir.constant byte 1)) Mir.skip }) ≡ false
+leaf_bad_type = refl

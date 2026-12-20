@@ -1,28 +1,27 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Straight-line Darwin arm64 code for the byte subset of typed MIR.
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+-- Darwin arm64 emission for byte programs and checked u64 leaf functions.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Prim.Native.String use String, slice, ◌++◌
-from RattleLanguage.Options use any, bind, only_if, repeat, ◌>>=◌
+from RattleLanguage.Options use all, any, bind, only_if, repeat, ◌>>=◌
 use RattleLanguage.Syntax as Mir
 from RattleLemmas.Tests use if◌then◌else◌
 from native.Bool use eqb, ltb
 from native.List use get_elem?, get_or, length, set
-from std.Bool use Bool, false, true, ◌&&◌
+from std.Bool use Bool, false, not, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 
--- All immediates fit in four decimal digits, including the frame size.
+-- Frame sizes need four digits; a 16-bit part of a constant needs five.
 abbrev digits : (fuel n : ℕ) → String
 digits zero _ = ""
 digits (suc fuel) n =
     let last = slice "0123456789" (n % 10) (n % 10 + 1) in
     if ltb n 10 then last else digits fuel (n / 10) ++ last
 
--- A byte local gets one stack byte. A with_storage pointer can only be
--- dereferenced directly, so its slot holds the pointee itself.
-abbrev address : Mir.Local → String
-address x = "[sp, #" ++ (digits 4 x ++ "]")
+-- Byte locals and word spills both use byte offsets from the adjusted sp.
+abbrev address : ℕ → String
+address offset = "[sp, #" ++ (digits 4 offset ++ "]")
 
 -- Track initialization and strict arithmetic independently of the emitted
 -- loads, stores and operations. Each instruction after the prologue starts with |.
@@ -37,9 +36,13 @@ read values reg x = do
   n ← get_or values x none
   some (n, "|ldrb " ++ (reg ++ (", " ++ address x)))
 
-abbrev place : List Mir.Local → Mir.Place → Option Mir.Local
-place live (Mir.deref (Mir.copy x) (Mir.int Mir.u8)) = only_if (any (eqb x) live) x
-place _ _ = none
+abbrev is_byte : Mir.Ty → Bool
+is_byte (Mir.int Mir.u8) = true
+is_byte _ = false
+
+abbrev place : (Mir.Ty → Bool) → List Mir.Local → Mir.Place → Option Mir.Local
+place accepts live (Mir.deref (Mir.copy x) ty) = only_if (accepts ty && any (eqb x) live) x
+place _ _ _ = none
 
 abbrev arithmetic : Mir.BinaryOp → ℕ → ℕ → Option Code
 arithmetic (Mir.add Mir.strict) x y = only_if (ltb (x + y) 256) (x + y, "|add w0, w0, w1")
@@ -47,28 +50,26 @@ arithmetic (Mir.sub Mir.strict) x y = if ltb x y then none else some (x - y, "|s
 arithmetic (Mir.mul Mir.strict) x y = only_if (ltb (x * y) 256) (x * y, "|mul w0, w0, w1")
 arithmetic _ _ _ = none
 
--- A continuation emits the reachable suffix given the current slot values.
-abbrev Next : Type 0
-Next = Values → Option String
+-- A continuation emits the reachable suffix given the current slot state.
+abbrev Next : Type 0 → Type 0
+Next State = State → Option String
 
-abbrev write : Values → Mir.Local → Next → Code → Option String
+abbrev write : Values → Mir.Local → Next Values → Code → Option String
 write values x next (n, code) = do
   rest ← next (set values x (some n))
   some (code ++ ("|strb w0, " ++ (address x ++ rest)))
 
 mod _ (types : List Mir.Ty) where
-  abbrev byte_local : Mir.Local → Bool
-  byte_local x = elim (get_elem? types x) [ some (Mir.int Mir.u8) ↦ true | _ ↦ false ]
-
   abbrev operand : Values → String → Mir.Operand → Option Code
-  operand values reg (Mir.copy x) = if byte_local x then read values reg x else none
+  operand values reg (Mir.copy x) =
+      if is_byte (get_or types x Mir.unit) then read values reg x else none
   operand _ reg (Mir.constant (Mir.int Mir.u8) n) =
       only_if (ltb n 256) (n, "|mov " ++ (reg ++ (", #" ++ digits 4 n)))
   operand _ _ _ = none
 
   abbrev rvalue : List Mir.Local → Values → Mir.Rvalue → Option Code
   rvalue _ values (Mir.operand arg) = operand values "w0" arg
-  rvalue live values (Mir.load src) = bind (place live src) (read values "w0")
+  rvalue live values (Mir.load src) = bind (place is_byte live src) (read values "w0")
   rvalue _ values (Mir.binary op (Mir.int Mir.u8) left right) = do
     (x, a) ← operand values "w0" left
     (y, b) ← operand values "w1" right
@@ -76,22 +77,37 @@ mod _ (types : List Mir.Ty) where
     some (n, a ++ (b ++ instruction))
   rvalue _ _ _ = none
 
+  abbrev assign_byte : List Mir.Local → Mir.Local → Mir.Rvalue → Next Values → Next Values
+  assign_byte live x rhs next values = bind (rvalue live values rhs) (write values x next)
+
+  abbrev return_byte : Mir.Operand → Next Values
+  return_byte arg values = do
+    (_, code) ← operand values "w0" arg
+    some code
+
+-- Both targets check the same control flow and storage lifetimes. A direct
+-- store writes the slot of the live pointer, just as an assignment writes a local.
+mod _ {State : Type 0} (types : List Mir.Ty) (accepts : Mir.Ty → Bool)
+    (clear : State → Mir.Local → State)
+    (assign : List Mir.Local → Mir.Local → Mir.Rvalue → Next State → Next State)
+    (finish : Mir.Operand → Next State) where
   -- Only blocks push exit targets, innermost first. Each continuation
   -- captures the live storage at its destination. Return ignores the suffix.
-  abbrev body : Mir.Body → List Mir.Local → List Next → Next → Next
+  abbrev body : Mir.Body → List Mir.Local → List (Next State) → Next State → Next State
   body Mir.skip _ _ next values = next values
   body (Mir.seq (Mir.assign x rhs) rest) live exits next values =
-      if byte_local x
-      then bind (rvalue live values rhs) (write values x (body rest live exits next))
+      if accepts (get_or types x Mir.unit)
+      then assign live x rhs (body rest live exits next) values
       else none
   body (Mir.seq (Mir.store dst arg) rest) live exits next values = do
-    x ← place live dst
-    bind (operand values "w0" arg) (write values x (body rest live exits next))
-  body (Mir.seq (Mir.with_storage x (Mir.int Mir.u8) inner) rest) live exits next values =
+    x ← place accepts live dst
+    assign live x (Mir.operand arg) (body rest live exits next) values
+  body (Mir.seq (Mir.with_storage x ty inner) rest) live exits next values =
       elim (get_elem? types x) [
         | some Mir.non_null ↦
-            if any (eqb x) live then none
-            else body inner (x ∷ live) exits (body rest live exits next) (set values x none)
+            if accepts ty && not (any (eqb x) live)
+            then body inner (x ∷ live) exits (body rest live exits next) (clear values x)
+            else none
         | _ ↦ none
       ]
   body (Mir.seq (Mir.block inner) rest) live exits next values =
@@ -99,9 +115,7 @@ mod _ (types : List Mir.Ty) where
   body (Mir.seq (Mir.exit depth) _) _ exits _ values = do
     resume ← get_elem? exits depth
     resume values
-  body (Mir.seq (Mir.return arg) _) _ _ _ values = do
-    (_, code) ← operand values "w0" arg
-    some code
+  body (Mir.seq (Mir.return arg) _) _ _ _ values = finish arg values
   body _ _ _ _ _ = none
 
 abbrev signature : ℕ → List Mir.Ty → Mir.Ty → Bool
@@ -116,7 +130,137 @@ emit f =
     let frame = ((count + 15) / 16) * 16 in
     if signature f.generics.parameter_count f.parameters f.result && ltb frame 4096
     then do
-      code ← body f.variables f.body [] [] (λ _. none) (repeat count none)
+      code ← body {State = Values} f.variables is_byte (λ vs x. set vs x none)
+          (assign_byte f.variables) (return_byte f.variables)
+          f.body [] [] (λ _. none) (repeat count none)
       let size = digits 4 frame
       some ("sub sp, sp, #" ++ (size ++ (code ++ ("|add sp, sp, #" ++ size))))
+    else none
+
+-- Word locations are immutable. A MIR copy, load or store can share the
+-- location even if its source local is reassigned later. No pointers escape.
+pub data Location : Type 0 where
+  in_register : ℕ → Location
+  immediate : ℕ → Location
+  spilled : (offset : ℕ) → Location
+
+abbrev Slots : Type 0
+Slots = List (Option Location)
+
+-- Current slots, number of arithmetic results, instructions so far.
+abbrev Leaf : Type 0
+Leaf = Slots × ℕ × String
+
+abbrev is_word : Mir.Ty → Bool
+is_word (Mir.int Mir.u64) = true
+is_word _ = false
+
+abbrev arguments : ℕ → Slots → Slots
+arguments zero slots = slots
+arguments (suc n) slots = arguments n (some (in_register n) ∷ slots)
+
+abbrev join : List String → String
+join [] = ""
+join (part ∷ rest) = part ++ join rest
+
+abbrev reg : ℕ → String
+reg n = "x" ++ digits 2 n
+
+-- MOVZ initializes the whole register. MOVK patches nonzero upper halfwords.
+abbrev upper : String → ℕ → String → String
+upper dst n shift =
+    let part = n % 65536 in
+    if eqb part 0 then "" else join [ "movk ", dst, ", #", digits 5 part, ", lsl #", shift, "|" ]
+
+abbrev move : String → Location → String
+move dst (in_register n) = join [ "mov ", dst, ", ", reg n, "|" ]
+move dst (spilled offset) = join [ "ldr ", dst, ", ", address offset, "|" ]
+move dst (immediate n) = join [
+    "movz ", dst, ", #", digits 5 (n % 65536), "|",
+    upper dst (n / (2 ^ 16)) "16", upper dst (n / (2 ^ 32)) "32", upper dst (n / (2 ^ 48)) "48" ]
+
+abbrev source : String → Location → String × String
+source _ (in_register n) = ("", reg n)
+source scratch location = (move scratch location, scratch)
+
+-- Keep x0..x7 live for the whole computation. Results occupy x8..x12,
+-- then distinct stack slots. x13 and x14 load operands; x15 is scratch
+-- for the high product or quotient, then the destination of a spilled result.
+abbrev result_registers : ℕ
+result_registers = 5
+
+abbrev word_frame : ℕ → ℕ
+word_frame count = ((count - result_registers + 1) / 2) * 16
+
+abbrev destination : ℕ → Location × String × String
+destination n =
+    if ltb n result_registers then (in_register (8 + n), reg (8 + n), "")
+    else let offset = (n - result_registers) * 8 in
+        (spilled offset, "x15", join [ "str x15, ", address offset, "|" ])
+
+abbrev operation : Mir.BinaryOp → (dst a b : String) → Option String
+operation (Mir.add Mir.strict) dst a b =
+    some (join [ "adds ", dst, ", ", a, ", ", b, "|b.hs 1f|" ])
+operation (Mir.sub Mir.strict) dst a b =
+    some (join [ "cmp ", a, ", ", b, "|b.lo 1f|sub ", dst, ", ", a, ", ", b, "|" ])
+operation (Mir.mul Mir.strict) dst a b =
+    some (join [ "umulh x15, ", a, ", ", b, "|cbnz x15, 1f|mul ", dst, ", ", a, ", ", b, "|" ])
+operation (Mir.div Mir.strict) dst a b =
+    some (join [ "cbz ", b, ", 1f|udiv ", dst, ", ", a, ", ", b, "|" ])
+operation (Mir.rem Mir.strict) dst a b =
+    some (join [ "cbz ", b, ", 1f|udiv x15, ", a, ", ", b, "|msub ", dst,
+        ", x15, ", b, ", ", a, "|" ])
+operation _ _ _ _ = none
+
+-- Five register results plus at most 510 eight-byte spills. Both outcomes
+-- restore the same aligned frame. x1 distinguishes a successful zero from a fault.
+abbrev finish_word : ℕ → String → String
+finish_word count code =
+    let frame = word_frame count in
+    let size = digits 4 frame in
+    let result = code ++ "mov x1, #1" in
+    let paths = if eqb count 0 then result else result ++ "|b 2f|1:|mov x0, #0|mov x1, #0|2:" in
+    if eqb frame 0 then paths
+    else join [ "sub sp, sp, #", size, "|", paths, "|add sp, sp, #", size ]
+
+mod _ (types : List Mir.Ty) where
+  abbrev word_operand : Slots → Mir.Operand → Option Location
+  word_operand slots (Mir.copy x) =
+      if is_word (get_or types x Mir.unit) then get_or slots x none else none
+  word_operand _ (Mir.constant (Mir.int Mir.u64) n) = only_if (ltb n (2 ^ 64)) (immediate n)
+  word_operand _ _ = none
+
+  abbrev assign_word : List Mir.Local → Mir.Local → Mir.Rvalue → Next Leaf → Next Leaf
+  assign_word _ x (Mir.operand arg) next (slots, n, code) = do
+    value ← word_operand slots arg
+    next (set slots x (some value), n, code)
+  assign_word live x (Mir.load src) next (slots, n, code) = do
+    index ← place is_word live src
+    value ← get_or slots index none
+    next (set slots x (some value), n, code)
+  assign_word _ x (Mir.binary op (Mir.int Mir.u64) a b) next (slots, n, code) = do
+    left ← word_operand slots a
+    right ← word_operand slots b
+    let (load_a, lhs) = source "x13" left
+    let (load_b, rhs) = source "x14" right
+    (value, dst, save) ← only_if (ltb (word_frame (suc n)) 4096) (destination n)
+    checked ← operation op dst lhs rhs
+    -- Even a dead assignment can fault, so emit its checks unconditionally.
+    next (set slots x (some value), suc n, join [ code, load_a, load_b, checked, save ])
+  assign_word _ _ _ _ _ = none
+
+  abbrev return_word : Mir.Operand → Next Leaf
+  return_word arg (slots, n, code) = do
+    result ← word_operand slots arg
+    some (finish_word n (code ++ move "x0" result))
+
+abbrev pub emit_leaf : Mir.Function → Option String
+emit_leaf f =
+    let types = Mir.local_types f in
+    let arity = length f.parameters in
+    let slots = arguments arity (repeat (length f.variables) none) in
+    if eqb f.generics.parameter_count 0 && is_word f.result
+        && ltb 0 arity && ltb arity 9 && all is_word f.parameters
+    then body {State = Leaf} types is_word (λ state x. (set state.0 x none, state.1, state.2))
+        (assign_word types) (return_word types) f.body [] [] (λ _. none) (slots, 0, "")
     else none

@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// --dot sums this product over two input buffers, not two scalar arguments.
+pub fn dot(weight: i8, value: u8) -> i32 {
+    (weight as i32) * (value as i32)
+}

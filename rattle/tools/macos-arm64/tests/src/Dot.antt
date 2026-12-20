@@ -1,0 +1,98 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Bypass the source check so malformed MIR reaches the recognizer directly.
+from RattleDarwin.Dot use is_dot
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use ◌⨾◌
+from std.Bool use false, true
+from std.List use [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+abbrev i8 : Mir.Ty
+i8 = Mir.int Mir.i8
+
+abbrev u8 : Mir.Ty
+u8 = Mir.int Mir.u8
+
+abbrev i32 : Mir.Ty
+i32 = Mir.int Mir.i32
+
+abbrev slot : Mir.Local → Mir.Ty → Mir.Place
+slot p ty = Mir.deref (Mir.copy p) ty
+
+-- Keep the reference's slots, but vary the second load, cast, operation
+-- and returned local independently.
+abbrev lane : Mir.Ty → Mir.Local → Mir.Rvalue → Mir.Rvalue → Mir.Local → Mir.Function
+lane ty p widen op result = record {
+  generics = record {
+    parameter_count = 0;
+    terms = [ Mir.type_term i8, Mir.type_term u8, Mir.type_term i32 ];
+  };
+  parameters = [ i8, u8 ];
+  result = i32;
+  variables = [ i32, Mir.non_null, Mir.non_null, i8, i32, Mir.non_null, ty, i32, i32, i32,
+      Mir.non_null, Mir.non_null, Mir.usize, Mir.int Mir.u32, Mir.unit, Mir.raw_pointer,
+      Mir.non_null, Mir.non_null ];
+  body = Mir.block (
+    Mir.with_storage 4 u8 (
+      Mir.with_storage 3 i8 (
+        Mir.store (slot 3 i8) (Mir.copy 0)
+        ⨾ Mir.store (slot 4 u8) (Mir.copy 1)
+        ⨾ Mir.with_storage 7 i32 (
+          Mir.assign 5 (Mir.load (slot 3 i8))
+          ⨾ Mir.assign 6 (Mir.cast i8 i32 (Mir.copy 5))
+          ⨾ Mir.store (slot 7 i32) (Mir.copy 6)
+          ⨾ Mir.assign 8 (Mir.load (slot p ty))
+          ⨾ Mir.assign 9 widen
+          ⨾ Mir.assign 10 (Mir.load (slot 7 i32))
+          ⨾ Mir.assign 11 op ⨾ Mir.skip)
+        ⨾ Mir.skip)
+      ⨾ Mir.skip)
+    ⨾ Mir.assign 2 (Mir.operand (Mir.copy 11)) ⨾ Mir.skip)
+    ⨾ Mir.return (Mir.copy result) ⨾ Mir.skip;
+}
+
+abbrev widen_byte : Mir.Rvalue
+widen_byte = Mir.cast u8 i32 (Mir.copy 8)
+
+abbrev operation : Mir.BinaryOp → Mir.Rvalue
+operation op = Mir.binary op i32 (Mir.copy 10) (Mir.copy 9)
+
+abbrev multiply : Mir.Rvalue
+multiply = operation (Mir.mul Mir.strict)
+
+abbrev valid : Mir.Function
+valid = lane u8 4 widen_byte multiply 2
+
+dot_ok : is_dot valid ≡ true
+dot_ok = refl
+
+wrong_abi : is_dot (record valid { parameters = [ u8, i8 ] }) ≡ false
+wrong_abi = refl
+
+wrong_result : is_dot (record valid { result = Mir.int Mir.u32 }) ≡ false
+wrong_result = refl
+
+missing_locals : is_dot (record valid { variables = [] }) ≡ false
+missing_locals = refl
+
+same_input : is_dot (lane i8 3 (Mir.cast i8 i32 (Mir.copy 8)) multiply 2) ≡ false
+same_input = refl
+
+wrong_sign : is_dot (lane u8 4 (Mir.cast i8 i32 (Mir.copy 8)) multiply 2) ≡ false
+wrong_sign = refl
+
+wrong_cast : is_dot (lane u8 4 (Mir.bit_cast u8 i32 (Mir.copy 8)) multiply 2) ≡ false
+wrong_cast = refl
+
+wrong_source : is_dot (lane u8 4 (Mir.cast u8 i32 (Mir.copy 5)) multiply 2) ≡ false
+wrong_source = refl
+
+wrapping : is_dot (lane u8 4 widen_byte (operation (Mir.mul Mir.wrapping)) 2) ≡ false
+wrapping = refl
+
+addition : is_dot (lane u8 4 widen_byte (operation (Mir.add Mir.strict)) 2) ≡ false
+addition = refl
+
+unused_product : is_dot (lane u8 4 widen_byte multiply 9) ≡ false
+unused_product = refl

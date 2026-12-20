@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Round down to whole ticks without ever forming bid + ask.
+pub fn midpoint(bid: u64, ask: u64) -> u64 {
+    bid + (ask - bid) / 2
+}

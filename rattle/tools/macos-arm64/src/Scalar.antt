@@ -1,0 +1,94 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Restrict the C-facing source subset before asking the reference front end
+-- to resolve names, check types and construct MIR. No assembly comes from here.
+from Prim.Native.Nat use ℕ, ◌^◌
+from Rattle.base.specs.Text use Text
+from Rattle.std_lemmas.specs.Comparisons use bytes_eq
+from Rattle.syntax.specs.Ast use Ast, Sort
+from Rattle.syntax.specs.Grammar use body, file, identifier, parse
+from Rattle.syntax.specs.Input use from_source
+from Rattle.syntax.specs.Literals use Value, literal_value
+from Rattle.syntax.specs.Lookahead use at, at_word, next, non, ◌or◌
+from Rattle.syntax.specs.Notation use
+    Rule, is, only_if, repeat, separator, token, ◌<·◌, ◌~◌, ◌·◌, ◌⇒◌, ◌∣◌
+from Rattle.syntax.specs.Tokens use decimal_end
+from Rattle.syntax.types use
+    CloseBrace, CloseParen, ColonColon, End, Minus, Percent, Plus, Pound, Slash, Star,
+    token-TokenKind as TokenKind
+from RattleDarwin.Reference use Report, inspect_leaf as reference_leaf
+from RattleLanguage.Options use any
+from RattleLemmas.Text use codes
+from RattleReference.Prelude.Actions use refused
+from RattleReference.Prelude.Failures use Failure
+from native.Bool use ltb
+from native.List use drop, length
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+
+-- The syntax tree erases some hints and empty generic lists. Check the exact
+-- signature, explicit local annotations and absence of attributes as tokens.
+abbrev binding : Rule Text
+binding = identifier ~ ":" <· token (at_word (codes "u64"))
+
+abbrev body_token : Rule Text
+body_token = "let" ⇒ binding ~ "=" ∣ token (non (at Pound or at ColonColon or at End))
+
+abbrev signature : Text → ℕ → Rule (List Text)
+signature name limit =
+    is (λ (args : List Text). args) ~ "pub" ~ "fn" <· token (at_word name) ~ "("
+    · repeat 9 (at CloseParen) (binding <· separator "," (next ")")) ~ ")" ~ "->"
+    <· token (at_word (codes "u64")) ~ "{" <· repeat limit (at CloseBrace) body_token ~ "}"
+    <· only_if (at End)
+
+abbrev distinct : List Text → Bool
+distinct [] = true
+distinct (name ∷ rest) = not (any (bytes_eq name) rest) && distinct rest
+
+abbrev operator : TokenKind → Bool
+operator Plus = true
+operator Minus = true
+operator Star = true
+operator Slash = true
+operator Percent = true
+operator _ = false
+
+abbrev expression : List Text → Ast Sort.expr → Bool
+expression _ (Ast.literal word) = elim (literal_value word) [
+  | some (Value.integer n suffix) ↦
+      ltb n (2 ^ 64) && bytes_eq (drop (decimal_end word 0) word) suffix
+        && (bytes_eq suffix [] || bytes_eq suffix (codes "u64"))
+  | _ ↦ false
+]
+expression names (Ast.named (Ast.plain_path (Ast.cons (Ast.plain_segment name Ast.nil) Ast.nil))) =
+    any (bytes_eq name) names
+expression names (Ast.binary a op b) = operator op && expression names a && expression names b
+expression _ _ = false
+
+abbrev statements : List Text → Ast (Sort.many Sort.statement) → Bool
+statements names (Ast.cons (Ast.evaluate result false) Ast.nil) = expression names result
+statements names (Ast.cons (Ast.let_statement
+    (Ast.path_pattern (Ast.plain_path (Ast.cons (Ast.plain_segment name Ast.nil) Ast.nil)))
+    (Ast.some _) (Ast.some rhs) Ast.none) rest) =
+    not (any (bytes_eq name) names) && expression names rhs && statements (name ∷ names) rest
+statements _ _ = false
+
+abbrev supported : Text → Text → Bool
+supported name source = elim (parse (signature name (length source)) (from_source source)) [
+  | some (first ∷ rest) ↦
+      let args = first ∷ rest in
+      distinct args && elim (file source) [
+        | some (Ast.cons (Ast.declared Ast.nil Ast.public _
+            (Ast.function_item none _ Ast.nil _ (Ast.some _) Ast.nil Ast.nil (some input))) Ast.nil) ↦
+            elim (body input) [ some code ↦ statements args code | _ ↦ false ]
+        | _ ↦ false
+      ]
+  | _ ↦ false
+]
+
+abbrev pub inspect_leaf : Text → Text → Report
+inspect_leaf name source = elim (supported name source) [
+  | true ↦ reference_leaf source
+  | false ↦ refused (Failure.invalid "expected a public u64 leaf with 1-8 arguments and scalar arithmetic")
+]

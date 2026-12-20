@@ -29,7 +29,11 @@ def evaluate(module, definitions):
     return result.stdout
 
 
-def lower(source, work, emit_mir):
+def byte_list(data):
+    return "[ " + ", ".join(map(str, data)) + " ]"
+
+
+def lower(source, work, emit_mir, mode, name):
     # Like reference/stage0, pass source bytes as data, never as AnTT syntax.
     project = {
         "name": "DarwinInput",
@@ -45,16 +49,20 @@ def lower(source, work, emit_mir):
     (work / "antt-project.json").write_text(json.dumps(project), encoding="utf-8")
     module = work / "src/Lib.antt"
     module.parent.mkdir()
-    numbers = ", ".join(map(str, source))
+    arguments = byte_list(source)
+    entry = "inspect" if emit_mir else "compile"
+    if name is not None:
+        entry += f"_{mode}"
+        arguments = f"{byte_list(name.encode('ascii'))} {arguments}"
     if emit_mir:
         # The diagnostic prints the same typed input that compile passes to
-        # Machine.emit. AnTT can normalize a refusal with exit status zero.
+        # the emitter. AnTT can normalize a refusal with exit status zero.
         report = evaluate(
             module,
-            "from RattleDarwin use inspect\n"
+            f"from RattleDarwin use {entry}\n"
             "from RattleDarwin.Reference use Report\n"
             "abbrev pub value : Report\n"
-            f"value = inspect [ {numbers} ]\n",
+            f"value = {entry} {arguments}\n",
         )
         if report.startswith("RattleReference.Prelude.Actions.refused "):
             raise SystemExit(f"Rattle: error: reference MIR unavailable: {report[:300]}")
@@ -65,9 +73,9 @@ def lower(source, work, emit_mir):
     result = evaluate(
         module,
         "from Prim.Native.String use String\n"
-        "from RattleDarwin use compile\n"
+        f"from RattleDarwin use {entry}\n"
         "abbrev pub value : String\n"
-        f"value = compile [ {numbers} ]\n",
+        f"value = {entry} {arguments}\n",
     )
     try:
         value = json.loads(result)
@@ -77,19 +85,37 @@ def lower(source, work, emit_mir):
         raise SystemExit(f"Rattle: {value}")
 
     body = value[3:].replace("|", "\n")
-    return f".text\n.globl _main\n.p2align 2\n_main:\n{body}\nret\n"
+    symbol = "_main" if name is None else f"_rattle_{name}"
+    # Darwin returns a pair of u64s in x0/x1. A legacy scalar caller only
+    # observes x0, so the two entry points can share the same instructions.
+    labels = [symbol]
+    if mode == "leaf" and name is not None:
+        labels.append(f"_checked_rattle_{name}")
+    exports = "\n".join(f".globl {label}" for label in labels)
+    entry_points = "\n".join(f"{label}:" for label in labels)
+    return f".text\n{exports}\n.p2align 2\n{entry_points}\n{body}\nret\n"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--leaf", metavar="NAME",
+                        help="build a u64 object exporting rattle_NAME and checked_rattle_NAME")
+    target.add_argument("--dot", metavar="NAME",
+                        help="reduce a typed i8 × u8 product to an I8MM dot kernel exporting rattle_NAME")
     output = parser.add_mutually_exclusive_group()
     output.add_argument("-S", "--assembly", action="store_true",
-                        help="write assembly instead of linking a Mach-O executable")
+                        help="write assembly instead of an executable or object")
     output.add_argument("--emit-mir", action="store_true",
                         help="dump typed reference MIR instead of emitting ARM64 code")
     parser.add_argument("-o", "--output", required=True, type=Path)
     args = parser.parse_args()
+    # This name becomes a Mach-O symbol. AnTT also checks it against the source.
+    mode = "dot" if args.dot is not None else "leaf"
+    name = args.dot if args.dot is not None else args.leaf
+    if name is not None and not (name.isascii() and name.isidentifier()):
+        parser.error(f"--{mode} expects an ASCII identifier")
     if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
         parser.error("use a native arm64 Python on macOS")
     if not ANTT.is_file():
@@ -101,12 +127,13 @@ def main():
     # Only replace the old output after all requested stages succeed.
     with TemporaryDirectory(prefix=".rattle-", dir=args.output.absolute().parent) as tmp:
         work = Path(tmp)
-        text = lower(args.source.read_bytes(), work, args.emit_mir)
+        text = lower(args.source.read_bytes(), work, args.emit_mir, mode, name)
         artifact = work / ("main.mir" if args.emit_mir else "main.s")
         artifact.write_text(text, encoding="utf-8")
         if not (args.assembly or args.emit_mir):
-            binary = work / "program"
-            subprocess.run(["/usr/bin/clang", "-arch", "arm64", artifact, "-o", binary], check=True)
+            binary = work / ("function.o" if name is not None else "program")
+            flags = ["-c"] if name is not None else []
+            subprocess.run(["/usr/bin/clang", "-arch", "arm64", *flags, artifact, "-o", binary], check=True)
             artifact = binary
         artifact.replace(args.output)
 

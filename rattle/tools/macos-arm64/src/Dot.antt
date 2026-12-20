@@ -1,0 +1,117 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Recognize the scalar product used for one lane of the mixed-sign dot product.
+from Prim.Native.Nat use zero
+from Rattle.base.specs.Text use Text
+from Rattle.std_lemmas.specs.Comparisons use bytes_eq
+from Rattle.syntax.specs.Grammar use identifier, parse
+from Rattle.syntax.specs.Input use from_source
+from Rattle.syntax.specs.Lookahead use at, at_word
+from Rattle.syntax.specs.Notation use Rule, is, only_if, token, ◌<·◌, ◌~◌, ◌·◌, ◌⇒◌, ◌∣◌
+from Rattle.syntax.types use End
+from RattleDarwin.Reference use Report, inspect_leaf
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use ◌⨾◌
+from RattleLemmas.Text use codes
+from RattleReference.Prelude.Actions use refused
+from RattleReference.Prelude.Failures use Failure
+from native.Bool use eqb
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Option use some
+
+abbrev cast_name : Rule Text
+cast_name = identifier ~ "as" <· token (at_word (codes "i32"))
+
+abbrev factor : Rule Text
+factor = "(" ⇒ cast_name ~ ")" ∣ cast_name
+
+abbrev both_parameters : Text → Text → Text → Text → Bool
+both_parameters a b x y = not (bytes_eq a b) &&
+    ((bytes_eq a x && bytes_eq b y) || (bytes_eq a y && bytes_eq b x))
+
+abbrev syntax : Text → Rule Bool
+syntax name =
+    is both_parameters ~ "pub" ~ "fn" <· token (at_word name) ~ "("
+    · identifier ~ ":" <· token (at_word (codes "i8")) ~ ","
+    · identifier ~ ":" <· token (at_word (codes "u8")) ~ ")" ~ "->"
+    <· token (at_word (codes "i32")) ~ "{" · factor ~ "*" · factor ~ "}"
+    <· only_if (at End)
+
+abbrev pub inspect_dot : Text → Text → Report
+inspect_dot name source = elim (parse (syntax name) (from_source source)) [
+  | some true ↦ inspect_leaf source
+  | _ ↦ refused (Failure.invalid "expected one named pub fn multiplying i8 and u8 arguments cast to i32")
+]
+
+-- Match the reference lowering exactly. Parameters 0 and 1 live in scoped
+-- slots 3 and 4. Either may be evaluated first, but each must be read once
+-- and widened by a value-preserving cast from its own signedness.
+pattern abbrev signed : Mir.Ty
+signed = Mir.int Mir.i8
+
+pattern abbrev unsigned : Mir.Ty
+unsigned = Mir.int Mir.u8
+
+pattern abbrev wide : Mir.Ty
+wide = Mir.int Mir.i32
+
+pattern abbrev slot : Mir.Local → Mir.Ty → Mir.Place
+slot p ty = Mir.deref (Mir.copy p) ty
+
+abbrev source_type : Mir.Local → Mir.Ty → Mir.Ty → Mir.Ty → Bool
+source_type p signed signed signed = eqb p 3
+source_type p unsigned unsigned unsigned = eqb p 4
+source_type _ _ _ _ = false
+
+-- Slot 7 saves the first widened value while evaluating the second. The
+-- product always fits in i32: -128 * 255 ≤ product ≤ 127 * 255.
+abbrev product : Mir.Ty → Mir.Ty → Mir.Body → Bool
+product left right (
+    Mir.assign x (Mir.load (slot a tx))
+    ⨾ Mir.assign i (Mir.cast cx wide (Mir.copy sx))
+    ⨾ Mir.store (slot saved wide) (Mir.copy si)
+    ⨾ Mir.assign y (Mir.load (slot b ty))
+    ⨾ Mir.assign j (Mir.cast cy wide (Mir.copy sy))
+    ⨾ Mir.assign k (Mir.load (slot restored wide))
+    ⨾ Mir.assign z (Mir.binary (Mir.mul Mir.strict) wide (Mir.copy lhs) (Mir.copy rhs))
+    ⨾ Mir.skip) =
+    source_type a left tx cx && source_type b right ty cy && not (eqb a b)
+    && eqb x 5 && eqb sx x && eqb i 6 && eqb si i && eqb saved 7
+    && eqb y 8 && eqb sy y && eqb j 9 && eqb restored saved && eqb k 10
+    && eqb z 11 && eqb lhs k && eqb rhs j
+product _ _ _ = false
+
+abbrev inputs : Mir.Ty → Mir.Ty → Mir.Body → Bool
+inputs left right (
+    Mir.store (slot a signed) (Mir.copy x)
+    ⨾ Mir.store (slot b unsigned) (Mir.copy y)
+    ⨾ Mir.with_storage tmp wide code ⨾ Mir.skip) =
+    eqb a 3 && eqb x 0 && eqb b 4 && eqb y 1 && eqb tmp 7 && product left right code
+inputs _ _ _ = false
+
+-- The block must deliver local 11 to the return via local 2. There are no
+-- other statements, exits, or calls, including inside the storage scopes.
+abbrev body : Mir.Ty → Mir.Ty → Mir.Body → Bool
+body left right (
+    Mir.block (
+      Mir.with_storage b unsigned (Mir.with_storage a signed code ⨾ Mir.skip)
+      ⨾ Mir.assign dst (Mir.operand (Mir.copy src)) ⨾ Mir.skip)
+    ⨾ Mir.return (Mir.copy result) ⨾ Mir.skip) =
+    eqb a 3 && eqb b 4 && eqb dst 2 && eqb src 11 && eqb result dst && inputs left right code
+body _ _ _ = false
+
+abbrev pub is_dot : Mir.Function → Bool
+is_dot (record {
+    generics = record {
+      parameter_count = zero;
+      terms = [ Mir.type_term signed, Mir.type_term unsigned, Mir.type_term wide ];
+    };
+    parameters = [ signed, unsigned ];
+    result = wide;
+    variables = [ wide, Mir.non_null, Mir.non_null, left, wide, Mir.non_null, right, wide, wide,
+        wide, Mir.non_null, Mir.non_null, Mir.usize, Mir.int Mir.u32, Mir.unit, Mir.raw_pointer,
+        Mir.non_null, Mir.non_null ];
+    body = code;
+  }) = body left right code
+is_dot _ = false

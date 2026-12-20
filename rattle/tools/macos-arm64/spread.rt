@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Prices are in integer ticks. The caller must supply bid < ask.
+pub fn spread(bid: u64, ask: u64) -> u64 {
+    ask - bid
+}

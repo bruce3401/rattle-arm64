@@ -1,0 +1,79 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- --dot means sum the checked scalar product over two equal-length buffers.
+-- This is an explicit reduction ABI, not the ABI of the source function.
+from Prim.Native.String use String, ◌++◌
+from RattleDarwin.Dot use is_dot
+from RattleLanguage.Options use only_if
+from RattleLanguage.Syntax use Function
+from std.List use List, [], ◌∷◌
+from std.Option use Option
+
+abbrev assembly : List String → String
+assembly [] = ""
+assembly (line ∷ []) = line
+assembly (line ∷ rest) = line ++ ("|" ++ assembly rest)
+
+-- x0: signed weights, x1: unsigned activations, x2: byte count. The caller
+-- checks FEAT_I8MM and provides readable buffers. Use only caller-saved regs.
+-- For n ≤ 65536 even the sum of absolute products is ≤ 128 * 255 * 65536
+-- < 2^31. INT32_MIN is therefore distinct from every valid result.
+abbrev kernel : String
+kernel = assembly [
+    ".arch_extension i8mm",
+    "cmp x2, #16, lsl #12",
+    "b.ls 1f",
+    "mov w0, #0x80000000",
+    "ret",
+  "1:",
+    "movi v0.4s, #0",
+    "cmp x2, #64",
+    "b.lo 3f",
+    "movi v1.4s, #0",
+    "movi v2.4s, #0",
+    "movi v3.4s, #0",
+  "2:",
+    -- Four independent accumulators. USDOT takes the unsigned operand first.
+    -- Fixed offsets avoid chaining loads through two pointer updates per row block.
+    "ldp q4, q5, [x0]",
+    "ldp q16, q17, [x1]",
+    "ldp q6, q7, [x0, #32]",
+    "ldp q18, q19, [x1, #32]",
+    "usdot v0.4s, v16.16b, v4.16b",
+    "usdot v1.4s, v17.16b, v5.16b",
+    "usdot v2.4s, v18.16b, v6.16b",
+    "usdot v3.4s, v19.16b, v7.16b",
+    "add x0, x0, #64",
+    "add x1, x1, #64",
+    "sub x2, x2, #64",
+    "cmp x2, #64",
+    "b.hs 2b",
+    "add v0.4s, v0.4s, v1.4s",
+    "add v2.4s, v2.4s, v3.4s",
+    "add v0.4s, v0.4s, v2.4s",
+  "3:",
+    "cmp x2, #16",
+    "b.lo 5f",
+  "4:",
+    "ldr q4, [x0], #16",
+    "ldr q16, [x1], #16",
+    "usdot v0.4s, v16.16b, v4.16b",
+    "sub x2, x2, #16",
+    "cmp x2, #16",
+    "b.hs 4b",
+  "5:",
+    "addv s0, v0.4s",
+    "fmov w3, s0",
+    "cbz x2, 7f",
+  "6:",
+    -- No vector loads past the end, even when the row isn't padded.
+    "ldrsb w4, [x0], #1",
+    "ldrb w5, [x1], #1",
+    "madd w3, w4, w5, w3",
+    "subs x2, x2, #1",
+    "b.ne 6b",
+  "7:",
+    "mov w0, w3" ]
+
+abbrev pub emit_dot : Function → Option String
+emit_dot f = only_if (is_dot f) kernel
